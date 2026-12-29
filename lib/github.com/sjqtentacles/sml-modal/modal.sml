@@ -2,7 +2,7 @@
 
     Two independent validity engines that must agree:
       - Engine A: prefixed analytic tableau (Fitting-style).
-      - Engine B: bounded finite Kripke model enumeration (finite model property).
+      - Engine B: finite Kripke model construction (finite model property).
 
     Pure and deterministic: no FFI, threads, clock, or randomness.  All exposed
     collections are sorted and de-duplicated for byte-identical output across
@@ -70,7 +70,7 @@ struct
         | go Bot         acc = acc
     in sortDedupStr (go f []) end
 
-  (* number of distinct subformulas (drives the model bound) *)
+  (* number of distinct subformulas *)
   fun size f =
     let
       (* collect subformulas as pretty strings into a sorted-unique count via list *)
@@ -292,89 +292,135 @@ struct
     end
 
   (* ================================================================== Engine B: validModels *)
-  (* Bounded finite-model enumeration.  A formula is valid in a class iff no
-     model of that class falsifies it at some world.  By the finite-model
-     property each of K/T/S4/S5 has a small-model bound: a counter-model, if
-     one exists, can be found with at most (modal-depth + 1) worlds.  We search
-     n = 1 .. bound worlds, where bound = min(modalDepth f + 1, maxWorlds),
-     enumerating every class-admissible relation and every valuation in a fixed
-     deterministic order. *)
-  val maxWorlds = 4
+  (* A formula f is valid in a class iff no model of that class falsifies it at
+     some world.  By the finite-model property (filtration) it is enough to look
+     at models whose worlds differ in the truth of a subformula of f, and all of
+     those are part of one largest model, which is built here:
 
-  fun modalDepth f =
-    case f of
-      Var _ => 0
-    | Top => 0
-    | Bot => 0
-    | Not p => modalDepth p
-    | And (p,q) => Int.max (modalDepth p, modalDepth q)
-    | Or  (p,q) => Int.max (modalDepth p, modalDepth q)
-    | Imp (p,q) => Int.max (modalDepth p, modalDepth q)
-    | Iff (p,q) => Int.max (modalDepth p, modalDepth q)
-    | Box p => 1 + modalDepth p
-    | Dia p => 1 + modalDepth p
+       - a candidate world is an assignment of true/false to the variables of f
+         and to its distinct Box/Dia subformulas;
+       - s sees t whenever the class and the modal formulas at s allow it;
+       - worlds with a true Dia (or false Box) and no visible witness for it are
+         removed until none is left to remove.
+
+     f is valid iff every remaining world makes it true.  There are 2^(vars +
+     modal subformulas) candidates, so this is for small formulas. *)
+
+  (* distinct Box/Dia subformulas *)
+  fun modals f =
+    let
+      fun add (g, acc) = if List.exists (fn h => h = g) acc then acc else g :: acc
+      fun go g acc =
+        case g of
+          Var _ => acc
+        | Top => acc
+        | Bot => acc
+        | Not p => go p acc
+        | And (p,q) => go q (go p acc)
+        | Or  (p,q) => go q (go p acc)
+        | Imp (p,q) => go q (go p acc)
+        | Iff (p,q) => go q (go p acc)
+        | Box p => add (g, go p acc)
+        | Dia p => add (g, go p acc)
+    in List.rev (go f []) end
+
+  (* does `pred` hold for some bool list of length n?  All-false comes first. *)
+  fun existsBits n pred =
+    let
+      fun go 0 bits = pred bits
+        | go i bits = go (i - 1) (false :: bits) orelse go (i - 1) (true :: bits)
+    in go n [] end
 
   fun validModels fr f =
     let
       val ks = vars f
       val k  = length ks
-      val bound = Int.min (modalDepth f + 1, maxWorlds)
+      val ms = modals f
 
-      (* all pairs on n worlds, in fixed order *)
-      fun allPairs n =
-        List.concat (List.tabulate (n, fn a =>
-          List.tabulate (n, fn b => (a, b))))
-
-      (* enumerate all subsets of a list, fixed order *)
-      fun subsets [] = [[]]
-        | subsets (x :: xs) =
-            let val rest = subsets xs
-            in List.concat (List.map (fn s => [s, x :: s]) rest) end
-
-      fun varIndex x =
-        let fun find i [] = ~1
-              | find i (y :: ys) = if x = y then i else find (i+1) ys
-        in find 0 ks end
-
-      (* a valuation is an int bitmask over n*k cells; cell (w,vi) = w*k+vi *)
-      fun cellIndex w vi = w * k + vi
-      fun bitSet (mask, i) =
-        Word.andb (Word.>> (mask, Word.fromInt i), 0w1) = 0w1
-      fun mkVal mask (w, x) =
-        let val vi = varIndex x
-        in if vi < 0 then false else bitSet (mask, cellIndex w vi) end
-
-      fun searchN n =
-        if n > bound then false  (* no counter-model found up to bound *)
-        else
+      (* one-world models: a quick way out for many formulas that are not valid,
+         and all there is to check for a formula without Box/Dia *)
+      fun oneWorld access =
+        existsBits k (fn bits =>
           let
-            val pairs = allPairs n
-            val rels = subsets pairs
-            (* keep only relations meeting the class condition *)
-            fun relOk access =
-              frameSatisfies fr { worlds = n, access = access, val_ = fn _ => false }
-            val goodRels = List.filter relOk rels
-            val cells = n * k
-            val nVals = Word.<< (0w1, Word.fromInt cells)   (* 2^cells *)
-            val worldsList = List.tabulate (n, fn i => i)
-            fun tryRels [] = searchN (n + 1)
-              | tryRels (access :: more) =
-                  let
-                    fun tryVals v =
-                      if v >= nVals then tryRels more
-                      else
-                        let
-                          val M = { worlds = n, access = access, val_ = mkVal v }
-                          val falsified =
-                            List.exists (fn w => not (force M w f)) worldsList
-                        in
-                          if falsified then true
-                          else tryVals (v + 0w1)
-                        end
-                  in tryVals 0w0 end
-          in tryRels goodRels end
+            val tbl = ListPair.zip (ks, bits)
+            fun v (_, x) = List.exists (fn (y, b) => x = y andalso b) tbl
+          in not (force { worlds = 1, access = access, val_ = v } 0 f) end)
+      val falsifiedByOne =
+        oneWorld [(0, 0)] orelse (fr = K andalso not (null ms) andalso oneWorld [])
+
+      (* a world, reduced to what matters to the others and to f: the truth of
+         each modal subformula, of each one's body, and of f *)
+      fun world mbits vbits =
+        let
+          val mt = ListPair.zip (ms, mbits)
+          val vt = ListPair.zip (ks, vbits)
+          fun ev g =
+            case g of
+              Var x => List.exists (fn (y, b) => x = y andalso b) vt
+            | Top => true
+            | Bot => false
+            | Not p => not (ev p)
+            | And (p,q) => ev p andalso ev q
+            | Or  (p,q) => ev p orelse ev q
+            | Imp (p,q) => not (ev p) orelse ev q
+            | Iff (p,q) => ev p = ev q
+            | _ => List.exists (fn (h, b) => b andalso g = h) mt
+          fun body (Box p) = ev p
+            | body (Dia p) = ev p
+            | body _ = false
+        in (mbits, List.map body ms, ev f) end
+
+      (* a check for every modal subformula: is it a Box, its truth at s, and
+         its truth and its body's truth at t *)
+      fun allModals ok (sm, tm, tb) =
+        let
+          fun go (m :: ms, a :: sm, b :: tm, c :: tb) =
+                ok (case m of Box _ => true | _ => false, a, b, c)
+                andalso go (ms, sm, tm, tb)
+            | go _ = true
+        in go (ms, sm, tm, tb) end
+
+      fun sees ((sm, _, _), (tm, tb, _)) =
+        allModals (fn (isBox, a, _, c) => if isBox then not a orelse c
+                                          else not c orelse a) (sm, tm, tb)
+        andalso
+        (case fr of
+           K  => true
+         | T  => true
+         | S4 => allModals (fn (isBox, a, b, _) => if isBox then not a orelse b
+                                                   else not b orelse a) (sm, tm, tb)
+         | S5 => sm = tm)
+
+      fun candidates () =
+        let
+          val found = ref []
+          fun note w =
+            if (fr = K orelse sees (w, w))
+               andalso not (List.exists (fn x => x = w) (!found))
+            then found := w :: !found else ()
+          val _ = existsBits (length ms) (fn mbits =>
+                    existsBits k (fn vbits => (note (world mbits vbits); false)))
+        in !found end
+
+      fun prune ws =
+        let
+          fun witnessed (s as (sm, _, _)) =
+            let
+              val seen = List.filter (fn t => sees (s, t)) ws
+              fun go (m :: ms, a :: sm, i) =
+                    (case m of
+                       Box _ => a orelse
+                                List.exists (fn (_, tb, _) => not (List.nth (tb, i))) seen
+                     | _ => not a orelse
+                            List.exists (fn (_, tb, _) => List.nth (tb, i)) seen)
+                    andalso go (ms, sm, i + 1)
+                | go _ = true
+            in go (ms, sm, 0) end
+          val kept = List.filter witnessed ws
+        in if length kept = length ws then ws else prune kept end
     in
-      not (searchN 1)
+      not falsifiedByOne
+      andalso (null ms orelse List.all (fn (_, _, t) => t) (prune (candidates ())))
     end
 
   (* ================================================================== Engine A: validTableau *)
@@ -388,12 +434,18 @@ struct
        K  : direct successors
        T  : self + direct successors
        S4 : self + all (transitive) descendants
-       S5 : every prefix on the branch (equivalence) *)
+       S5 : every prefix on the branch (equivalence)
+
+     Every branch is finite, so there is no step limit.  A pi item fires only if
+     no prefix accessible from it has its body yet, and only when no other rule
+     applies.  In K and T modal depth drops from parent to child.  In S5 each
+     body needs one prefix for the whole branch.  In S4 a Box is copied along
+     with its body, so a prefix carries all that its ancestors require of its
+     descendants; a prefix whose formulas all occur at one ancestor can then
+     share that ancestor's successors, and makes none of its own. *)
 
   fun validTableau fr f =
     let
-      val cap = 200000
-
       fun prefixEq (a : int list, b : int list) = (a = b)
       fun itemEq ((s1,f1),(s2,f2)) = prefixEq (s1,s2) andalso f1 = f2
       fun hasItem items it = List.exists (fn x => itemEq (x, it)) items
@@ -437,7 +489,6 @@ struct
         | Not (Imp (a,b))  => SOME [(sg,a),(sg,Not b)]
         | Not (Not a)      => SOME [(sg,a)]
         | Iff (a,b)        => SOME [(sg, Imp(a,b)),(sg, Imp(b,a))]
-        | Not (Iff (a,b))  => SOME [(sg, Not(Imp(a,b))),(sg, Not(Imp(b,a)))]
         | _ => NONE
 
       (* beta: disjunctive branching -> list of alternative item-lists *)
@@ -446,6 +497,7 @@ struct
           Or (a,b)        => SOME [[(sg,a)],[(sg,b)]]
         | Imp (a,b)       => SOME [[(sg,Not a)],[(sg,b)]]
         | Not (And (a,b)) => SOME [[(sg,Not a)],[(sg,Not b)]]
+        | Not (Iff (a,b)) => SOME [[(sg,a),(sg,Not b)],[(sg,Not a),(sg,b)]]
         | _ => NONE
 
       fun piBody ff =
@@ -454,10 +506,8 @@ struct
         case ff of Box a => SOME a | Not (Dia a) => SOME (Not a) | _ => NONE
 
       (* Saturate all non-branching rules (alpha, nu) to a fixpoint, returning
-         the augmented (items, edges, prefixes, counter).  pi creates a fresh
-         world each time it fires (once per distinct pi item, tracked via the
-         child it produces). *)
-      fun saturate (items, edges, prefixes, counter) =
+         the augmented items. *)
+      fun saturate (items, edges, prefixes) =
         let
           (* one alpha step that adds something new *)
           fun alphaStep [] = NONE
@@ -473,59 +523,66 @@ struct
               case nuBody ff of
                 NONE => acc
               | SOME body =>
-                  let val taus = accessible prefixes edges sg
+                  let
+                    val taus = accessible prefixes edges sg
+                    fun add (nw, a) =
+                      if hasItem items nw orelse hasItem a nw then a else nw :: a
                   in List.foldr (fn (tau, a) =>
-                       let val nw = (tau, body)
-                       in if hasItem items nw orelse hasItem a nw then a else nw :: a end)
+                       let val a = add ((tau, body), a)
+                       in if fr = S4 then add ((tau, ff), a) else a end)
                        acc taus
                   end)
               [] items
         in
           case alphaStep items of
-            SOME fresh => saturate (fresh @ items, edges, prefixes, counter)
+            SOME fresh => saturate (fresh @ items, edges, prefixes)
           | NONE =>
             let val nn = nuNew ()
             in
               if not (null nn)
-              then saturate (nn @ items, edges, prefixes, counter)
-              else (items, edges, prefixes, counter)
+              then saturate (nn @ items, edges, prefixes)
+              else items
             end
         end
 
-      (* fire all pi items that have not yet produced a successor.  We mark a pi
-         item as fired by checking whether some edge from sg leads to a child
-         whose item-set already contains the body — simpler: track fired pis in
-         a list of (sg, ff). *)
-      fun firePis (items, edges, prefixes, counter, fired) =
+      (* S4 only: do all formulas at sg occur at one of its ancestors? *)
+      fun blocked items sg =
         let
+          fun at p = List.mapPartial (fn (q, g) => if prefixEq (p, q) then SOME g else NONE) items
+          val here = at sg
+          fun covers p =
+            let val there = at p
+            in List.all (fn g => List.exists (fn h => g = h) there) here end
+          fun up [] = false
+            | up (_ :: p) = not (null p) andalso (covers p orelse up p)
+        in up sg end
+
+      (* fire the oldest pi item that still needs a successor *)
+      fun firePi (items, edges, prefixes, counter) =
+        let
+          fun needed (sg, body) =
+            not (List.exists (fn tau => hasItem items (tau, body))
+                             (accessible prefixes edges sg))
+            andalso not (fr = S4 andalso blocked items sg)
           fun findPi [] = NONE
             | findPi ((sg,ff) :: rest) =
                 (case piBody ff of
-                   SOME body =>
-                     if List.exists (fn x => itemEq (x,(sg,ff))) fired
-                     then findPi rest
-                     else SOME (sg, ff, body)
+                   SOME body => if needed (sg, body) then SOME (sg, body) else findPi rest
                  | NONE => findPi rest)
         in
-          case findPi items of
+          case findPi (List.rev items) of
             NONE => NONE
-          | SOME (sg, ff, body) =>
-              let
-                val child = counter :: sg
-                val edges' = (sg, child) :: edges
-                val prefixes' = child :: prefixes
-                val items' = (child, body) :: items
-              in SOME (items', edges', prefixes', counter + 1, (sg,ff) :: fired) end
+          | SOME (sg, body) =>
+              let val child = counter :: sg
+              in SOME ((child, body) :: items, (sg, child) :: edges,
+                       child :: prefixes, counter + 1) end
         end
 
-      (* main loop on a single branch.  steps guards termination. *)
-      fun loop steps (items, edges, prefixes, counter, fired) =
-        if steps <= 0 then false
-        else if isClosed items then true
+      (* main loop on a single branch *)
+      fun loop (items, edges, prefixes, counter) =
+        if isClosed items then true
         else
-          let
-            val (items, edges, prefixes, counter) =
-              saturate (items, edges, prefixes, counter)
+          let val items = saturate (items, edges, prefixes)
           in
             if isClosed items then true
             else
@@ -544,19 +601,19 @@ struct
                 case findBeta items of
                   SOME branches =>
                     List.all (fn br =>
-                      loop (steps-1) (br @ items, edges, prefixes, counter, fired))
+                      loop (br @ items, edges, prefixes, counter))
                       branches
                 | NONE =>
                   (* no alpha/nu/beta progress: try a pi (creates a world) *)
-                  case firePis (items, edges, prefixes, counter, fired) of
-                    SOME st => loop (steps-1) st
+                  case firePi (items, edges, prefixes, counter) of
+                    SOME st => loop st
                   | NONE => false   (* saturated open branch: f is not valid *)
               end
           end
 
       val root : int list = [0]
     in
-      loop cap ([(root, Not f)], [], [root], 1, [])
+      loop ([(root, Not f)], [], [root], 1)
     end
 
   (* ================================================================== combined *)

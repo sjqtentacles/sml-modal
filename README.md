@@ -7,9 +7,13 @@ frame classes **K, T, S4, S5**: a parser, pretty-printer, Kripke semantics, and
 two independent validity engines that must agree on every input —
 
 - a **prefixed analytic tableau** (Fitting-style), and
-- **bounded finite Kripke model enumeration**, which exploits the finite-model
-  property (a counter-model, if one exists, is found within a small world
-  bound).
+- **finite Kripke model construction**, which exploits the finite-model property
+  (a formula that fails somewhere in a class fails in a finite model whose
+  worlds differ in the truth of its subformulas).
+
+Both decide validity exactly and always finish, but their cost can grow
+exponentially with the formula; the model engine looks at up to
+2^(variables + `[]`/`<>` subformulas) worlds.
 
 The two engines are cross-checked by `isValid`, which runs both and raises
 `Disagree` if they ever differ. They never do on the test corpus.
@@ -91,7 +95,7 @@ structure Modal : sig
 
   (* validity engines *)
   val validTableau : frame -> form -> bool   (* Engine A: prefixed tableau *)
-  val validModels  : frame -> form -> bool   (* Engine B: model enumeration *)
+  val validModels  : frame -> form -> bool   (* Engine B: model construction *)
 
   (* runs both engines; raises Disagree if they differ *)
   exception Disagree of string
@@ -240,14 +244,14 @@ lib/github.com/sjqtentacles/
 examples/
   demo.sml      parser, force, K/T/S4/S5 validity, S5 theorem, readings
 test/
-  harness.sml / test.sml                     175 reference checks
+  harness.sml / test.sml                     241 reference checks
   entry.sml / main.sml
 tools/polybuild                              Poly/ML build wrapper
 ```
 
 ## Tests
 
-175 deterministic checks across 10 sections:
+241 deterministic checks across 14 sections:
 
 - **Parser / pretty round-trip** (21): every connective and modal operator;
   `pretty . parse` stable under re-parsing; associativity and parenthesization.
@@ -267,6 +271,9 @@ tools/polybuild                              Poly/ML build wrapper
   plus the K/T discrimination.
 - **isSatisfiable** (5): `p` satisfiable, `p & ~p` not, etc.
 - **Reading** (4): epistemic / deontic aliases.
+- **Negated biconditional** (33), **counter-models that need many worlds** (12),
+  **many variables** (5) and **termination in S4 and S5** (16): fixed verdicts
+  that both engines must give.
 
 Run `make all-tests` to verify identical output under both compilers.
 

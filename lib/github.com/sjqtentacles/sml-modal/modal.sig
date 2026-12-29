@@ -5,9 +5,12 @@
    must agree:
 
      - a prefixed analytic tableau (Fitting-style), and
-     - bounded finite Kripke model enumeration (the engine exploits the
-       finite-model property: each class has a small-model bound as a function
-       of the number of subformulas).
+     - finite Kripke model construction (the engine exploits the finite-model
+       property: a formula that fails somewhere in a class fails in a model
+       whose worlds differ in the truth of its subformulas).
+
+   Both decide validity exactly, with no bound to run into. The cost of either
+   can grow exponentially with the formula.
 
    FORMULAS
    --------
@@ -43,7 +46,7 @@
    DETERMINISM
    -----------
    No FFI, threads, clock or randomness.  Tableau rule selection and model
-   enumeration are both in a fixed deterministic order, so the same inputs
+   construction are both in a fixed deterministic order, so the same inputs
    always produce the same outputs under MLton and Poly/ML.
 *)
 
@@ -71,7 +74,7 @@ sig
   (* sorted, de-duplicated propositional variable names *)
   val vars   : form -> string list
 
-  (* number of distinct subformulas (drives the model bound) *)
+  (* number of distinct subformulas *)
   val size   : form -> int
 
   (* ------------------------------------------------------------------ engines *)
@@ -79,13 +82,14 @@ sig
   (* Engine A: prefixed analytic tableau. true iff `f` is valid in `frame`. *)
   val validTableau : frame -> form -> bool
 
-  (* Engine B: bounded finite Kripke model enumeration. true iff no
-     counter-model with up to the class small-model bound falsifies `f`. *)
+  (* Engine B: finite Kripke model construction. true iff `f` is valid in
+     `frame`. Takes time exponential in the number of variables and Box/Dia
+     subformulas. *)
   val validModels  : frame -> form -> bool
 
   (* ------------------------------------------------------------------ combined *)
 
-  (* Runs both engines; raises Fail if they disagree (the flagship invariant).
+  (* Runs both engines; raises Disagree if they disagree (the flagship invariant).
      Otherwise returns their common answer. *)
   exception Disagree of string
   val isValid : frame -> form -> bool

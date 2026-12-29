@@ -12,6 +12,9 @@
       8. isValid returns the agreed value and does not raise on the corpus
       9. isSatisfiable basic checks
      10. Reading aliases
+     11. Negated biconditionals, and counter-models past the old world and
+         variable limits
+     12. Termination in S4 and S5
 *)
 
 structure Tests =
@@ -239,6 +242,64 @@ struct
   ; check "permitted = Dia" (Modal.Reading.permitted (pf "p")= Modal.Dia (pf "p"))
   )
 
+  (* ------------------------------------------------------------------ 11. verdicts *)
+  (* both engines give `expected` in every listed class *)
+  fun verdict expected (frs, s) =
+    List.app (fn fr =>
+      checkString (frameName fr ^ (if expected then " |= " else " |/= ") ^ s)
+        (Bool.toString expected ^ " " ^ Bool.toString expected,
+         Bool.toString (Modal.validTableau fr (pf s)) ^ " "
+         ^ Bool.toString (Modal.validModels fr (pf s))))
+    frs
+
+  fun testVerdicts () =
+  ( section "Negated biconditional"
+  ; List.app (verdict false)
+      [ (frames, "p <-> q"), (frames, "[](p <-> q)"), (frames, "~(p <-> q)")
+      , (frames, "<>p <-> <>q") ]
+  ; List.app (verdict true)
+      [ (frames, "p <-> p"), (frames, "(p <-> q) <-> (q <-> p)")
+      , (frames, "~(p <-> q) <-> (p <-> ~q)"), (frames, "<>p <-> ~[]~p") ]
+  ; check "~(p <-> q) satisfiable in K"
+      (Modal.isSatisfiable Modal.K (pf "~(p <-> q)") handle Modal.Disagree _ => false)
+
+  ; section "Counter-models that need many worlds"
+    (* three (four) successors that no two of p, q, r (s) share *)
+  ; verdict false (frames,
+      "<>p & <>q & <>r -> <>(p & q) | <>(p & r) | <>(q & r)")
+  ; verdict false (frames,
+      "<>p & <>q & <>r & <>s -> <>(p & (q | r | s)) | <>(q & (r | s)) | <>(r & s)")
+  ; verdict true (frames, "<>p & <>q & [](p -> q) -> <>(p & q)")
+
+  ; section "Many variables"
+  ; let
+      fun vs n = List.tabulate (n, fn i => "p" ^ Int.toString i)
+      fun noneOf n = pf ("~(" ^ String.concatWith " & " (List.map (fn v => "~" ^ v) (vs n)) ^ ")")
+    in
+      List.app (fn n =>
+        checkBool (Int.toString n ^ " variables, false at all-false")
+          (false, Modal.validModels Modal.K (noneOf n)))
+        [31, 32, 33, 64]
+    ; check "isValid on 32 variables"
+        (not (Modal.isValid Modal.K (noneOf 32)) handle Modal.Disagree _ => false)
+    end
+  )
+
+  (* ------------------------------------------------------------------ 12. termination *)
+  fun testTermination () =
+  ( section "Termination in S4 and S5"
+  ; List.app (verdict false)
+      [ ([Modal.S4, Modal.S5], "<>[]p"), ([Modal.S4, Modal.S5], "~[]<>p")
+      , ([Modal.S4], "[]<>p -> <>[]p"), ([Modal.S4], "<>[]<>p -> []<>p")
+      , ([Modal.S4, Modal.S5], "[](<>p & <>q) -> <>(p & q)")
+      , ([Modal.S4], "[](<>p & <>~p) -> []([]q | <>[]~q)") ]
+  ; List.app (verdict true)
+      [ ([Modal.S4, Modal.S5], "[]<>p -> []true")
+      , ([Modal.S4, Modal.S5], "[]<>[]<>p <-> []<>p")
+      , ([Modal.S4, Modal.S5], "[](<>p & <>q) -> <>(p & <>q)")
+      , ([Modal.S5], "<>[]<>p -> []<>p") ]
+  )
+
   (* ------------------------------------------------------------------ main runner *)
   fun runAll () =
   ( testRoundTrip ()
@@ -251,6 +312,8 @@ struct
   ; testIsValid ()
   ; testSatisfiable ()
   ; testReading ()
+  ; testVerdicts ()
+  ; testTermination ()
   ; Harness.run ()
   )
 
