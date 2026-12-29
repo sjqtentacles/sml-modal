@@ -15,6 +15,7 @@
      11. Negated biconditionals, and counter-models past the old world and
          variable limits
      12. Termination in S4 and S5
+     13. Formulas with many Box/Dia subformulas
 *)
 
 structure Tests =
@@ -300,6 +301,24 @@ struct
       , ([Modal.S5], "<>[]<>p -> []<>p") ]
   )
 
+  (* ------------------------------------------------------------------ 13. many modals *)
+  (* small enough for the model engine only if it does not walk through every
+     assignment of truth values to the modal subformulas *)
+  fun testManyModals () =
+  ( section "Many Box/Dia subformulas"
+  ; let
+      fun vs n = List.tabulate (n, fn i => "p" ^ Int.toString i)
+      fun each m sep n = String.concatWith sep (List.map (fn v => m ^ v) (vs n))
+      val few = "[](p -> q) & <>(p | q) & <>(p & ~r) & [](r | q) & <>(q -> r)"
+                ^ " & [](~r -> p) & <>(r <-> ~p) & <>(~p -> q) & [](p | r)"
+    in
+      verdict true (frames, each "[]" " & " 7 ^ " -> [](" ^ each "" " & " 7 ^ ")")
+    ; verdict true (frames, "<>(" ^ each "" " | " 7 ^ ") -> " ^ each "<>" " | " 7)
+    ; verdict true (frames, few ^ " -> <>(q & (p | r))")
+    ; verdict false (frames, few ^ " -> [](p | q -> r)")
+    end
+  )
+
   (* ------------------------------------------------------------------ main runner *)
   fun runAll () =
   ( testRoundTrip ()
@@ -314,6 +333,7 @@ struct
   ; testReading ()
   ; testVerdicts ()
   ; testTermination ()
+  ; testManyModals ()
   ; Harness.run ()
   )
 

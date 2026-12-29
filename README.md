@@ -12,8 +12,8 @@ two independent validity engines that must agree on every input —
   worlds differ in the truth of its subformulas).
 
 Both decide validity exactly and always finish, but their cost can grow
-exponentially with the formula; the model engine looks at up to
-2^(variables + `[]`/`<>` subformulas) worlds.
+exponentially with the formula, at worst with the number of variables and
+`[]`/`<>` subformulas together.
 
 The two engines are cross-checked by `isValid`, which runs both and raises
 `Disagree` if they ever differ. They never do on the test corpus.
@@ -244,14 +244,14 @@ lib/github.com/sjqtentacles/
 examples/
   demo.sml      parser, force, K/T/S4/S5 validity, S5 theorem, readings
 test/
-  harness.sml / test.sml                     241 reference checks
+  harness.sml / test.sml                     257 reference checks
   entry.sml / main.sml
 tools/polybuild                              Poly/ML build wrapper
 ```
 
 ## Tests
 
-241 deterministic checks across 14 sections:
+257 deterministic checks across 15 sections:
 
 - **Parser / pretty round-trip** (21): every connective and modal operator;
   `pretty . parse` stable under re-parsing; associativity and parenthesization.
@@ -272,8 +272,8 @@ tools/polybuild                              Poly/ML build wrapper
 - **isSatisfiable** (5): `p` satisfiable, `p & ~p` not, etc.
 - **Reading** (4): epistemic / deontic aliases.
 - **Negated biconditional** (33), **counter-models that need many worlds** (12),
-  **many variables** (5) and **termination in S4 and S5** (16): fixed verdicts
-  that both engines must give.
+  **many variables** (5), **termination in S4 and S5** (16) and **many Box/Dia
+  subformulas** (16): fixed verdicts that both engines must give.
 
 Run `make all-tests` to verify identical output under both compilers.
 

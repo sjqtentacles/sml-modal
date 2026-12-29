@@ -30,12 +30,12 @@ struct
   exception Disagree of string
 
   (* ================================================================== sorting *)
-  fun sortDedupStr xs =
+  fun sortDedup compare xs =
     let
       fun merge ([], ys) = ys
         | merge (xs, []) = xs
         | merge (x :: xs, y :: ys) =
-            (case String.compare (x, y) of
+            (case compare (x, y) of
                LESS    => x :: merge (xs, y :: ys)
              | GREATER => y :: merge (x :: xs, ys)
              | EQUAL   => x :: merge (xs, ys))   (* drop the duplicate *)
@@ -52,7 +52,7 @@ struct
       fun dedup [] = []
         | dedup [x] = [x]
         | dedup (x :: y :: rest) =
-            if x = y then dedup (y :: rest) else x :: dedup (y :: rest)
+            if compare (x, y) = EQUAL then dedup (y :: rest) else x :: dedup (y :: rest)
     in dedup sorted end
 
   (* ================================================================== vars / size *)
@@ -68,7 +68,7 @@ struct
         | go (Dia p)     acc = go p acc
         | go Top         acc = acc
         | go Bot         acc = acc
-    in sortDedupStr (go f []) end
+    in sortDedup String.compare (go f []) end
 
   (* number of distinct subformulas *)
   fun size f =
@@ -292,135 +292,204 @@ struct
     end
 
   (* ================================================================== Engine B: validModels *)
-  (* A formula f is valid in a class iff no model of that class falsifies it at
-     some world.  By the finite-model property (filtration) it is enough to look
-     at models whose worlds differ in the truth of a subformula of f, and all of
-     those are part of one largest model, which is built here:
+  (* f is valid in a class iff no finite model of the class falsifies it (finite
+     model property).  Every connective is read in terms of Not, And, Iff and
+     Dia, and `sub` lists the distinct bodies of the Dias, inner ones first.
+     What a world offers to the rest of a model is a set of such bodies, kept
+     as a bit mask:
 
-       - a candidate world is an assignment of true/false to the variables of f
-         and to its distinct Box/Dia subformulas;
-       - s sees t whenever the class and the modal formulas at s allow it;
-       - worlds with a true Dia (or false Box) and no visible witness for it are
-         removed until none is left to remove.
+       x  the bodies a with Dia a true at the world
+       y  the bodies true at the world itself
 
-     f is valid iff every remaining world makes it true.  There are 2^(vars +
-     modal subformulas) candidates, so this is for small formulas. *)
+     and Dia a holds at a world iff a is in the y of some world it sees, so x is
+     the union of those y.  All sets that occur in some model are built up:
 
-  (* distinct Box/Dia subformulas *)
-  fun modals f =
-    let
-      fun add (g, acc) = if List.exists (fn h => h = g) acc then acc else g :: acc
-      fun go g acc =
-        case g of
-          Var _ => acc
-        | Top => acc
-        | Bot => acc
-        | Not p => go p acc
-        | And (p,q) => go q (go p acc)
-        | Or  (p,q) => go q (go p acc)
-        | Imp (p,q) => go q (go p acc)
-        | Iff (p,q) => go q (go p acc)
-        | Box p => add (g, go p acc)
-        | Dia p => add (g, go p acc)
-    in List.rev (go f []) end
+       K, T  trees (reflexive ones in T), one level at a time: successors may
+             contribute any union of y sets found so far.  A formula of modal
+             depth d cannot see past d steps, so d levels suffice.
+       S5    one cluster of worlds that all see each other and share x.
+       S4    clusters above any union of the x sets of clusters found so far,
+             until nothing new turns up.
 
-  (* does `pred` hold for some bool list of length n?  All-false comes first. *)
-  fun existsBits n pred =
-    let
-      fun go 0 bits = pred bits
-        | go i bits = go (i - 1) (false :: bits) orelse go (i - 1) (true :: bits)
-    in go n [] end
+     The number of sets is at most 2^(Dias), and usually far smaller. *)
+
+  datatype core =
+      CTop
+    | CVar of IntInf.int            (* mask of the variable *)
+    | CNot of core
+    | CAnd of core * core
+    | CIff of core * core
+    | CDia of IntInf.int            (* mask of the body *)
 
   fun validModels fr f =
     let
-      val ks = vars f
-      val k  = length ks
-      val ms = modals f
+      val none : IntInf.int = 0
+      fun has (set, bit) = IntInf.andb (set, bit) <> none
+      fun numbered xs =
+        #1 (List.foldl (fn (x, (acc, bit)) => ((x, bit) :: acc, 2 * bit))
+                       ([], 1 : IntInf.int) xs)
+
+      val ks = numbered (vars f)
+
+      fun neg (CNot a) = a
+        | neg a = CNot a
+      (* translate, adding new Dia bodies to `sub` (newest first) *)
+      fun core (g, sub) =
+        let
+          fun two (a, b, make) =
+            let val (a, sub) = core (a, sub)
+                val (b, sub) = core (b, sub)
+            in (make (a, b), sub) end
+          fun dia (a, sub) =
+            case List.find (fn (b, _) => b = a) sub of
+              SOME (_, bit) => (CDia bit, sub)
+            | NONE =>
+                let val bit = case sub of (_, b) :: _ => 2 * b | [] => 1
+                in (CDia bit, (a, bit) :: sub) end
+        in
+          case g of
+            Var x => (case List.find (fn (y, _) => x = y) ks of
+                        SOME (_, bit) => CVar bit | NONE => CTop, sub)
+          | Top => (CTop, sub)
+          | Bot => (CNot CTop, sub)
+          | Not a => let val (a, sub) = core (a, sub) in (neg a, sub) end
+          | And (a,b) => two (a, b, CAnd)
+          | Or (a,b)  => two (a, b, fn (a, b) => neg (CAnd (neg a, neg b)))
+          | Imp (a,b) => two (a, b, fn (a, b) => neg (CAnd (a, neg b)))
+          | Iff (a,b) => two (a, b, CIff)
+          | Dia a => dia (core (a, sub))
+          | Box a => let val (a, sub) = core (a, sub)
+                         val (d, sub) = dia (neg a, sub)
+                     in (neg d, sub) end
+        end
+      val (f', subRev) = core (f, [])
+      val sub = List.rev subRev
+
+      (* truth at a world with the true variables v and the Dia set x *)
+      fun holds (v, x) g =
+        case g of
+          CTop => true
+        | CVar bit => has (v, bit)
+        | CNot a => not (holds (v, x) a)
+        | CAnd (a,b) => holds (v, x) a andalso holds (v, x) b
+        | CIff (a,b) => holds (v, x) a = holds (v, x) b
+        | CDia bit => has (x, bit)
+
+      (* x of a K or T world whose other successors contribute u *)
+      fun diaSet reflexive (v, u) =
+        if not reflexive then u
+        else List.foldl (fn ((a, bit), x) =>
+               if not (has (x, bit)) andalso holds (v, x) a
+               then IntInf.orb (x, bit) else x) u sub
+      fun falsifies reflexive u v = not (holds (v, diaSet reflexive (v, u)) f')
+
+      (* does `pred` hold for some set of variables?  The empty one comes first. *)
+      fun existsVal pred =
+        let
+          fun go ([], v) = pred v
+            | go ((_, bit) :: rest, v) = go (rest, v) orelse go (rest, IntInf.orb (v, bit))
+        in go (ks, none) end
 
       (* one-world models: a quick way out for many formulas that are not valid,
          and all there is to check for a formula without Box/Dia *)
-      fun oneWorld access =
-        existsBits k (fn bits =>
-          let
-            val tbl = ListPair.zip (ks, bits)
-            fun v (_, x) = List.exists (fn (y, b) => x = y andalso b) tbl
-          in not (force { worlds = 1, access = access, val_ = v } 0 f) end)
       val falsifiedByOne =
-        oneWorld [(0, 0)] orelse (fr = K andalso not (null ms) andalso oneWorld [])
+        existsVal (falsifies true none)
+        orelse (fr = K andalso not (null sub) andalso existsVal (falsifies false none))
 
-      (* a world, reduced to what matters to the others and to f: the truth of
-         each modal subformula, of each one's body, and of f *)
-      fun world mbits vbits =
+      val sortSets = sortDedup IntInf.compare
+      (* all unions of a set from `us` and any number of sets from `ys` *)
+      fun unions (us, ys) =
+        List.foldl (fn (y, us) =>
+          sortSets (List.revAppend (List.map (fn u => IntInf.orb (u, y)) us, us))) us ys
+
+      fun depth g =
+        case g of
+          Not a => depth a
+        | And (a,b) => Int.max (depth a, depth b)
+        | Or  (a,b) => Int.max (depth a, depth b)
+        | Imp (a,b) => Int.max (depth a, depth b)
+        | Iff (a,b) => Int.max (depth a, depth b)
+        | Box a => 1 + depth a
+        | Dia a => 1 + depth a
+        | _ => 0
+
+      fun allVals () =
+        List.foldl (fn ((_, bit), vs) =>
+          List.revAppend (List.map (fn v => IntInf.orb (v, bit)) vs, vs)) [none] ks
+
+      (* K, T: us is what the successors of a world can contribute *)
+      fun levels reflexive =
         let
-          val mt = ListPair.zip (ms, mbits)
-          val vt = ListPair.zip (ks, vbits)
-          fun ev g =
-            case g of
-              Var x => List.exists (fn (y, b) => x = y andalso b) vt
-            | Top => true
-            | Bot => false
-            | Not p => not (ev p)
-            | And (p,q) => ev p andalso ev q
-            | Or  (p,q) => ev p orelse ev q
-            | Imp (p,q) => not (ev p) orelse ev q
-            | Iff (p,q) => ev p = ev q
-            | _ => List.exists (fn (h, b) => b andalso g = h) mt
-          fun body (Box p) = ev p
-            | body (Dia p) = ev p
-            | body _ = false
-        in (mbits, List.map body ms, ev f) end
+          val vs = allVals ()
+          fun trueHere v x =
+            List.foldl (fn ((a, bit), y) =>
+              if holds (v, x) a then IntInf.orb (y, bit) else y) none sub
+          fun go (d, us) =
+            not (List.exists (fn u => List.exists (falsifies reflexive u) vs) us)
+            andalso
+            (d = 0 orelse
+             let
+               val ys = List.foldl (fn (u, acc) =>
+                          sortSets (List.revAppend
+                            (List.map (fn v => trueHere v (diaSet reflexive (v, u))) vs,
+                             acc))) [] us
+               val us' = unions ([none], ys)
+             in us' = us orelse go (d - 1, us') end)
+        in go (depth f, [none]) end
 
-      (* a check for every modal subformula: is it a Box, its truth at s, and
-         its truth and its body's truth at t *)
-      fun allModals ok (sm, tm, tb) =
+      (* The clusters that see others contributing u: a list of their x, each
+         with the variable sets of its worlds.  For each body in turn, either
+         Dia a is false and the worlds with a leave, or it is true and one of
+         the worlds with a, listed in `needs`, has to stay. *)
+      fun clusters vs u =
         let
-          fun go (m :: ms, a :: sm, b :: tm, c :: tb) =
-                ok (case m of Box _ => true | _ => false, a, b, c)
-                andalso go (ms, sm, tm, tb)
-            | go _ = true
-        in go (ms, sm, tm, tb) end
+          fun go ([], x, ws, _, acc) = (x, ws) :: acc
+            | go ((a, bit) :: rest, x, ws, needs, acc) =
+                if has (u, bit) then go (rest, x, ws, needs, acc)
+                else
+                  let
+                    fun here v = holds (v, x) a
+                    val yes = List.filter here ws
+                  in
+                    if null yes then go (rest, x, ws, needs, acc)
+                    else
+                      let
+                        val drop = List.filter (not o here)
+                        val ws' = drop ws
+                        val needs' = List.map drop needs
+                        val acc = if null ws' orelse List.exists null needs' then acc
+                                  else go (rest, x, ws', needs', acc)
+                      in go (rest, IntInf.orb (x, bit), ws, yes :: needs, acc) end
+                  end
+        in go (sub, u, vs, [], []) end
 
-      fun sees ((sm, _, _), (tm, tb, _)) =
-        allModals (fn (isBox, a, _, c) => if isBox then not a orelse c
-                                          else not c orelse a) (sm, tm, tb)
-        andalso
-        (case fr of
-           K  => true
-         | T  => true
-         | S4 => allModals (fn (isBox, a, b, _) => if isBox then not a orelse b
-                                                   else not b orelse a) (sm, tm, tb)
-         | S5 => sm = tm)
+      fun clusterOk (x, ws) = List.all (fn v => holds (v, x) f') ws
 
-      fun candidates () =
+      (* S4: us is closed under union, `new` its members not yet used *)
+      fun grow (vs, us, new) =
         let
-          val found = ref []
-          fun note w =
-            if (fr = K orelse sees (w, w))
-               andalso not (List.exists (fn x => x = w) (!found))
-            then found := w :: !found else ()
-          val _ = existsBits (length ms) (fn mbits =>
-                    existsBits k (fn vbits => (note (world mbits vbits); false)))
-        in !found end
-
-      fun prune ws =
-        let
-          fun witnessed (s as (sm, _, _)) =
-            let
-              val seen = List.filter (fn t => sees (s, t)) ws
-              fun go (m :: ms, a :: sm, i) =
-                    (case m of
-                       Box _ => a orelse
-                                List.exists (fn (_, tb, _) => not (List.nth (tb, i))) seen
-                     | _ => not a orelse
-                            List.exists (fn (_, tb, _) => List.nth (tb, i)) seen)
-                    andalso go (ms, sm, i + 1)
-                | go _ = true
-            in go (ms, sm, 0) end
-          val kept = List.filter witnessed ws
-        in if length kept = length ws then ws else prune kept end
+          (* ws depends on x alone, so one cluster per x is enough *)
+          val found = sortDedup (fn ((x, _), (y, _)) => IntInf.compare (x, y))
+                                (List.concat (List.map (clusters vs) new))
+        in
+          List.all clusterOk found
+          andalso
+          let
+            val us' = unions (us, List.map #1 found)
+            fun minus (x :: xs, y :: ys) =
+                  if x = y then minus (xs, ys) else x :: minus (xs, y :: ys)
+              | minus (xs, _) = xs
+            val new' = minus (us', us)
+          in null new' orelse grow (vs, us', new') end
+        end
     in
       not falsifiedByOne
-      andalso (null ms orelse List.all (fn (_, _, t) => t) (prune (candidates ())))
+      andalso (null sub orelse
+               (case fr of
+                  K  => levels false
+                | T  => levels true
+                | S5 => List.all clusterOk (clusters (allVals ()) none)
+                | S4 => grow (allVals (), [none], [none])))
     end
 
   (* ================================================================== Engine A: validTableau *)

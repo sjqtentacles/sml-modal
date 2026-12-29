@@ -83,8 +83,8 @@ sig
   val validTableau : frame -> form -> bool
 
   (* Engine B: finite Kripke model construction. true iff `f` is valid in
-     `frame`. Takes time exponential in the number of variables and Box/Dia
-     subformulas. *)
+     `frame`. At worst it takes time exponential in the number of variables and
+     Box/Dia subformulas. *)
   val validModels  : frame -> form -> bool
 
   (* ------------------------------------------------------------------ combined *)
